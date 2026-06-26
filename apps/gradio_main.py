@@ -1,3 +1,10 @@
+import os
+os.environ["OMP_NUM_THREADS"] = "1"
+os.environ["MKL_NUM_THREADS"] = "1"
+os.environ["OPENBLAS_NUM_THREADS"] = "1"
+os.environ["VECLIB_MAXIMUM_THREADS"] = "1"
+os.environ["NUMEXPR_NUM_THREADS"] = "1"
+
 import sys
 import io
 if sys.platform == "win32":
@@ -20,8 +27,8 @@ import queue
 import threading
 import yaml
 import uuid
-from vieneu_utils.core_utils import join_audio_chunks, env_bool, get_silence_duration_v2
-from vieneu_utils.phonemize_text import phonemize_to_chunks, normalize_to_chunks, normalize_to_chunks_v3
+from vieneu_utils.core_utils import split_text_into_chunks, join_audio_chunks, env_bool, get_silence_duration_v2
+from vieneu_utils.phonemize_text import phonemize_to_chunks
 # PuncNormalizer = sea_g2p.Normalizer luôn bật punc_norm=True.
 from vieneu_utils.phonemize_text import PuncNormalizer as Normalizer
 import gc
@@ -75,8 +82,8 @@ filtered_backbones["VieNeu-TTS-v3-Turbo (Thử nghiệm)"] = {
     "description": "🆕 v3 Turbo (early access) — 48kHz. Giọng mặc định dùng speaker token (ổn định hơn); Voice Cloning clone từ audio mẫu. Hỗ trợ tag cảm xúc [cười]/[hắng giọng]/[thở dài] (thử nghiệm). Bản dùng thử trước; v3 đầy đủ sẽ ra mắt trong vài tuần tới."
 }
 
-# GPU-only extras. On GPU the default is VieNeu-TTS-v2 (GPU); v3 Turbo stays the
-# default (and only option) on CPU machines (the v2/v1 GGUF CPU builds were removed).
+# GPU-only extras. v3 Turbo above is the default for BOTH CPU (ONNX) and GPU (PyTorch).
+# CPU machines get ONLY v3 Turbo (the v2/v1 GGUF CPU builds were removed).
 if HAS_GPU:
     filtered_backbones["VieNeu-TTS-v2 (GPU)"] = {
         "repo": "pnnbao-ump/VieNeu-TTS-v2",
@@ -878,9 +885,7 @@ def synthesize_speech(text: str, voice_choice: str, custom_audio, custom_text: s
             try:
                 from vieneu_utils.phonemize_text import phonemize_text_with_emotions
 
-                # Chia chunk theo TEXT đã normalize (giống v2-gpu, không vụn), giữ
-                # inline cues; phonemize TỪNG chunk khi dựng request.
-                v3_chunks = normalize_to_chunks_v3(raw_text, max_chars=max_chars_chunk)
+                v3_chunks = split_text_into_chunks(raw_text, max_chars=max_chars_chunk) or [raw_text]
                 v3_bs = max(1, int(max_batch_size_run)) if use_batch else 1
                 v3_engine_dev = getattr(getattr(tts, "engine", None), "device", None)
                 v3_can_batch = (
@@ -899,7 +904,6 @@ def synthesize_speech(text: str, voice_choice: str, custom_audio, custom_text: s
                             return
                         group = v3_chunks[i:i + v3_bs]
                         yield None, f"⚡ v3 Turbo: lô {i // v3_bs + 1} ({len(group)} đoạn, batch size {v3_bs})..."
-                        # group là các TEXT chunk -> phonemize từng cái (giữ inline cues).
                         reqs = [{"phonemes": phonemize_text_with_emotions(c), "ref_codes": ref_codes,
                                  "voice_token_id": v3_voice_token_id} for c in group]
                         v3_wavs.extend(tts._v3_batch_engine.generate_batch(
@@ -964,9 +968,10 @@ def synthesize_speech(text: str, voice_choice: str, custom_audio, custom_text: s
         if is_v2_turbo:
             text_chunks = phonemize_to_chunks(raw_text, max_chars=max_chars_chunk)
         else:
-            # Chia chunk SAU normalize: normalize cả văn bản trước rồi mới cắt theo
-            # độ dài ĐÃ chuẩn hóa (tránh chunk phình quá max_chars khi norm mở rộng).
-            text_chunks = normalize_to_chunks(raw_text, max_chars=max_chars_chunk)
+            text_chunks = []
+            for raw_chunk in split_text_into_chunks(raw_text, max_chars=max_chars_chunk):
+                normalized_chunk = _text_normalizer.normalize(raw_chunk)
+                text_chunks.extend(split_text_into_chunks(normalized_chunk, max_chars=max_chars_chunk))
             
         total_chunks = len(text_chunks)
 
@@ -1143,9 +1148,10 @@ def synthesize_speech(text: str, voice_choice: str, custom_audio, custom_text: s
         if is_v2_turbo:
             text_chunks = phonemize_to_chunks(raw_text, max_chars=max_chars_chunk)
         else:
-            # Chia chunk SAU normalize: normalize cả văn bản trước rồi mới cắt theo
-            # độ dài ĐÃ chuẩn hóa (tránh chunk phình quá max_chars khi norm mở rộng).
-            text_chunks = normalize_to_chunks(raw_text, max_chars=max_chars_chunk)
+            text_chunks = []
+            for raw_chunk in split_text_into_chunks(raw_text, max_chars=max_chars_chunk):
+                normalized_chunk = _text_normalizer.normalize(raw_chunk)
+                text_chunks.extend(split_text_into_chunks(normalized_chunk, max_chars=max_chars_chunk))
         
         def producer_thread():
             nonlocal error_msg
@@ -1306,8 +1312,8 @@ def _synthesize_conversation_v3(lines, mapping, temperature, max_chars_chunk, si
     """
     global tts
     from collections import defaultdict
-    from vieneu_utils.core_utils import join_audio_chunks
-    from vieneu_utils.phonemize_text import phonemize_text_with_emotions, normalize_to_chunks_v3
+    from vieneu_utils.core_utils import split_text_into_chunks, join_audio_chunks
+    from vieneu_utils.phonemize_text import phonemize_text_with_emotions
     # NOTE: KHÔNG import vieneu.v3_turbo_serve ở đây — module đó import torch ở cấp
     # module, nên trên bản cài CPU/macOS không-torch (ONNX) sẽ lỗi "No module named
     # 'torch'". Chỉ import bên trong nhánh CUDA bên dưới (nơi thực sự cần batch engine).
@@ -1370,10 +1376,9 @@ def _synthesize_conversation_v3(lines, mapping, temperature, max_chars_chunk, si
         if key not in voice_cache:
             voice_cache[key] = _voice_for(line['speaker'])
         ref_codes, vtok = voice_cache[key]
-        # Chia chunk theo TEXT đã normalize (giống v2-gpu), giữ inline cues, rồi
-        # phonemize từng chunk.
-        for chunk in normalize_to_chunks_v3(line['text'], max_chars=max_chars_chunk):
-            reqs.append({"phonemes": phonemize_text_with_emotions(chunk),
+        chunks = split_text_into_chunks(line['text'], max_chars=max_chars_chunk) or [line['text']]
+        for c in chunks:
+            reqs.append({"phonemes": phonemize_text_with_emotions(c),
                          "ref_codes": ref_codes, "voice_token_id": vtok})
             req_line.append(li)
 
@@ -1716,12 +1721,8 @@ with gr.Blocks(theme=theme, css=css, title="VieNeu-TTS", head=head_html) as demo
         with gr.Group():
             with gr.Row():
                 # --- BACKBONE & CODEC DEFAULT LOGIC ---
-                # GPU users default to VieNeu-TTS-v2 (GPU); CPU-only users get v3 Turbo
-                # (the only CPU backbone). v2 (GPU) is registered solely when HAS_GPU.
-                if HAS_GPU and "VieNeu-TTS-v2 (GPU)" in BACKBONE_CONFIGS:
-                    default_backbone = "VieNeu-TTS-v2 (GPU)"
-                else:
-                    default_backbone = "VieNeu-TTS-v3-Turbo (Thử nghiệm)"
+                # v3 Turbo is the default for everyone (CPU via ONNX, GPU via PyTorch).
+                default_backbone = "VieNeu-TTS-v3-Turbo (Thử nghiệm)"
                 if default_backbone not in BACKBONE_CONFIGS:
                     default_backbone = list(BACKBONE_CONFIGS.keys())[0]
                 
@@ -1854,16 +1855,7 @@ with gr.Blocks(theme=theme, css=css, title="VieNeu-TTS", head=head_html) as demo
                             # default and toggled on by on_backbone_change when a v3
                             # model is selected.
                             with gr.TabItem("🦜 Voice Cloning", id="custom_mode", visible=False) as tab_custom:
-                                # Initial clone-tab state must match the DEFAULT backbone:
-                                # on_backbone_change only fires when the dropdown changes, so a
-                                # v2-GPU default would otherwise keep v3's "no transcript" copy
-                                # and a hidden reference-text box (-> false "missing ref text").
-                                _default_is_v2_gpu = (default_backbone == "VieNeu-TTS-v2 (GPU)")
                                 clone_info_md = gr.Markdown(
-                                    "ℹ️ **Voice Cloning (VieNeu-TTS v2).** Tải lên audio mẫu 3–5 giây "
-                                    "và **nhập đúng nội dung** của audio đó (kể cả dấu câu) — v2 cần "
-                                    "reference transcript để clone giọng."
-                                    if _default_is_v2_gpu else
                                     "ℹ️ **Voice Cloning (VieNeu-TTS v3).** Chỉ cần tải lên audio mẫu "
                                     "3–5 giây; v3 clone trực tiếp từ audio, không cần nhập nội dung."
                                 )
@@ -1872,7 +1864,7 @@ with gr.Blocks(theme=theme, css=css, title="VieNeu-TTS", head=head_html) as demo
                                     cloning_warning_msg = gr.Markdown(visible=False, elem_id="cloning-warning")
                                     # v3 clones from audio only — the reference transcript box
                                     # is hidden for v3 (toggled by on_backbone_change).
-                                    custom_text = gr.Textbox(label="Nội dung audio mẫu - vui lòng gõ đúng nội dung của audio mẫu - kể cả dấu câu vì model rất nhạy cảm với dấu câu (.,?!)", visible=_default_is_v2_gpu)
+                                    custom_text = gr.Textbox(label="Nội dung audio mẫu - vui lòng gõ đúng nội dung của audio mẫu - kể cả dấu câu vì model rất nhạy cảm với dấu câu (.,?!)", visible=False)
                                     gr.Examples(
                                         examples=[
                                             [os.path.join(os.path.dirname(os.path.dirname(__file__)), "examples", "audio_ref", "example.wav"), "Ví dụ 2. Tính trung bình của dãy số."],
@@ -1986,10 +1978,9 @@ with gr.Blocks(theme=theme, css=css, title="VieNeu-TTS", head=head_html) as demo
                             info="Độ sáng tạo. Cao = đa dạng cảm xúc hơn nhưng dễ lỗi. Thấp = ổn định hơn."
                         )
                         max_chars_chunk_slider = gr.Slider(
-                            minimum=128, maximum=512,
-                            value=(384 if "v3" in default_backbone.lower() else 256), step=32,
+                            minimum=128, maximum=512, value=256, step=32,
                             label="📝 Max Chars per Chunk",
-                            info="Độ dài tối đa mỗi đoạn xử lý (mặc định v3 Turbo: 384, v2: 256)."
+                            info="Độ dài tối đa mỗi đoạn xử lý."
                         )
                 
                 # State to track current mode
@@ -2101,7 +2092,6 @@ with gr.Blocks(theme=theme, css=css, title="VieNeu-TTS", head=head_html) as demo
                 gr.update(visible=not is_v3),  # use_lmdeploy_cb — irrelevant for v3 (PyTorch, no LMDeploy)
                 gr.update(visible=is_v2_gpu),  # custom_text — only v2 needs a reference transcript
                 clone_info_update,             # clone_info_md
-                gr.update(value=384 if is_v3 else 256),  # max_chars_chunk_slider — v3 chunks longer
             )
 
         backbone_select.change(
@@ -2119,7 +2109,6 @@ with gr.Blocks(theme=theme, css=css, title="VieNeu-TTS", head=head_html) as demo
                 use_lmdeploy_cb,
                 custom_text,
                 clone_info_md,
-                max_chars_chunk_slider,
             ]
         )
         

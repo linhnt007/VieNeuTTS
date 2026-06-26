@@ -2,8 +2,6 @@
 
 from urllib.parse import urlparse
 
-import trafilatura
-
 
 def extract_text_from_url(url: str, max_chars: int = 5000) -> dict:
     """
@@ -11,6 +9,16 @@ def extract_text_from_url(url: str, max_chars: int = 5000) -> dict:
 
     Returns dict with keys: title, text, char_count, truncated, error
     """
+    try:
+        import trafilatura
+    except ImportError:
+        return {
+            "title": None,
+            "text": None,
+            "char_count": 0,
+            "truncated": False,
+            "error": "The 'trafilatura' library is required for URL extraction. Please install it using 'pip install trafilatura' or run with the 'gpu' dependency group (e.g. 'uv sync --group gpu').",
+        }
     # Validate URL
     try:
         parsed = urlparse(url)

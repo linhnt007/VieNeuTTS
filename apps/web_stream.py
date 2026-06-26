@@ -1,4 +1,4 @@
-
+from vieneu import Vieneu
 import os
 import time
 import asyncio
@@ -6,7 +6,6 @@ import numpy as np
 from fastapi import FastAPI
 from fastapi.responses import HTMLResponse, StreamingResponse
 import uvicorn
-from vieneu import Vieneu
 import io
 import wave
 from huggingface_hub import hf_hub_download
@@ -15,6 +14,11 @@ from huggingface_hub import hf_hub_download
 # CONFIG GGUF MODELS
 # ==========================================
 AVAILABLE_MODELS = {
+    "v3turbo": {
+        "id": "v3turbo",
+        "name": "VieNeu v3 Turbo (ONNX CPU) - Ultra Fast",
+        "desc": "Natively optimized CPU/ONNX mode. Faster than real-time!"
+    },
     "q4": {
         "id": "pnnbao-ump/VieNeu-TTS-0.3B-q4-gguf",
         "name": "VieNeu 0.3B (Q4_0) - Fast/Light",
@@ -32,7 +36,7 @@ AVAILABLE_MODELS = {
     }
 }
 
-DEFAULT_MODEL = "ngochuyen"
+DEFAULT_MODEL = "v3turbo"
 current_model_id = DEFAULT_MODEL
 app = FastAPI()
 
@@ -43,6 +47,13 @@ def load_model_instance(model_key):
     global tts, current_model_id
     print(f"⏳ Loading Model: {model_key}...")
     
+    if model_key == "v3turbo":
+        new_tts = Vieneu(mode="v3turbo")
+        tts = new_tts
+        current_model_id = model_key
+        print("✅ Model Loaded Successfully: v3turbo")
+        return
+
     repo_id = ""
     
     # Check if this is a preset model key
@@ -64,7 +75,8 @@ def load_model_instance(model_key):
             backbone_repo=repo_id,
             backbone_device="cpu", 
             codec_repo="neuphonic/neucodec-onnx-decoder-int8", 
-            codec_device="cpu" 
+            codec_device="cpu",
+            gguf_filename=None
         )
         tts = new_tts
         current_model_id = model_key
@@ -173,6 +185,10 @@ def float32_to_pcm16(audio_float):
     audio_int16 = (audio_float * 32767).clip(-32768, 32767).astype(np.int16)
     return audio_int16.tobytes()
 
+@app.get("/sample_rate")
+async def get_sample_rate():
+    return {"sample_rate": tts.sample_rate if tts else 24000}
+
 @app.get("/stream")
 async def stream_audio(text: str, voice_id: str = None):
     """Streaming Endpoint with Voice Support"""
@@ -189,7 +205,7 @@ async def stream_audio(text: str, voice_id: str = None):
         with wave.open(header, 'wb') as wav_file:
             wav_file.setnchannels(1)
             wav_file.setsampwidth(2)
-            wav_file.setframerate(24000)
+            wav_file.setframerate(tts.sample_rate if tts else 24000)
             wav_file.setnframes(100_000_000) 
         yield header.getvalue()
         

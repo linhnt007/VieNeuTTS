@@ -13,8 +13,8 @@ from typing import Any, Generator, List, Optional, Union
 import numpy as np
 
 from .base import BaseVieneuTTS
-from vieneu_utils.phonemize_text import phonemize_text_with_emotions, normalize_to_chunks_v3
-from vieneu_utils.core_utils import join_audio_chunks
+from vieneu_utils.phonemize_text import phonemize_text_with_emotions
+from vieneu_utils.core_utils import split_text_into_chunks, join_audio_chunks
 
 logger = logging.getLogger("Vieneu.V3Turbo")
 
@@ -54,11 +54,25 @@ class V3TurboVieNeuTTS(BaseVieneuTTS):
         if use_onnx:
             from ._v3_turbo_engine.onnx_runtime_lite import OnnxV3LiteEngine
             logger.info(f"⏳ Loading VieNeu-TTS v3 Turbo (ONNX/CPU, torch-free) from: {backbone_repo} ...")
+            if onnx_dir is None:
+                for p in [Path("onnx_flat"), Path(__file__).parents[2] / "onnx_flat"]:
+                    if p.exists() and (p / "vieneu_prefill.onnx").exists():
+                        onnx_dir = str(p.resolve())
+                        break
+
+            codec_dir = kwargs.get("codec_dir")
+            if codec_dir is None:
+                for p in [Path("codec_flat"), Path(__file__).parents[2] / "codec_flat"]:
+                    if p.exists() and (p / "moss_audio_tokenizer_decode_full.onnx").exists():
+                        codec_dir = str(p.resolve())
+                        break
             self.engine = OnnxV3LiteEngine(
                 checkpoint_path=backbone_repo,
                 onnx_repo=onnx_repo,
                 onnx_dir=onnx_dir,
+                codec_dir=kwargs.get("codec_dir"),
                 hf_token=hf_token,
+                threads=kwargs.get("threads", 0),
             )
             self.backend = "onnx"
         else:
@@ -178,7 +192,7 @@ class V3TurboVieNeuTTS(BaseVieneuTTS):
         top_p: float = 0.95,
         max_new_frames: int = 300,
         repetition_penalty: float = 1.2,
-        max_chars: int = 384,
+        max_chars: int = 128,
         silence_p: float = 0.15,
         crossfade_p: float = 0.0,
         apply_watermark: bool = True,
@@ -186,22 +200,29 @@ class V3TurboVieNeuTTS(BaseVieneuTTS):
     ) -> np.ndarray:
         ref_codes, voice_token_id = self._resolve_v3_ref(voice, ref_audio, ref_codes)
 
-        # Chia chunk theo TEXT đã normalize (giống v2-gpu, không vụn như cắt ở
-        # tầng phoneme), giữ inline cues, rồi phonemize TỪNG chunk.
-        chunks = normalize_to_chunks_v3(text, max_chars=max_chars)
+        # Chunking kiểu v1/v2 (standard): cắt TEXT theo max_chars, ghép có silence/crossfade.
+        chunks = split_text_into_chunks(text, max_chars=max_chars)
         if not chunks:
             return np.array([], dtype=np.float32)
 
-        all_wavs: List[np.ndarray] = []
-        for chunk in chunks:
-            ph = phonemize_text_with_emotions(chunk)
-            wav = self.engine.infer(
-                text="", phonemes=ph, ref_codes=ref_codes,
+        import concurrent.futures
+
+        def process_chunk(chunk):
+            phonemes = phonemize_text_with_emotions(chunk)
+            return self.engine.infer(
+                text="", phonemes=phonemes, ref_codes=ref_codes,
                 emotion=emotion, voice_token_id=voice_token_id,
                 temperature=temperature, top_k=top_k, top_p=top_p,
                 max_new_frames=max_new_frames, repetition_penalty=repetition_penalty,
             )
-            all_wavs.append(wav)
+
+        all_wavs = [None] * len(chunks)
+        max_workers = min(4, len(chunks))
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
+            futures = {executor.submit(process_chunk, chunk): i for i, chunk in enumerate(chunks)}
+            for future in concurrent.futures.as_completed(futures):
+                index = futures[future]
+                all_wavs[index] = future.result()
 
         final_wav = join_audio_chunks(all_wavs, self.sample_rate, silence_p, crossfade_p)
         return self._apply_watermark(final_wav) if apply_watermark else final_wav
@@ -218,22 +239,42 @@ class V3TurboVieNeuTTS(BaseVieneuTTS):
         top_p: float = 0.95,
         max_new_frames: int = 300,
         repetition_penalty: float = 1.2,
-        max_chars: int = 384,
+        max_chars: int = 128,
         apply_watermark: bool = True,
         **kwargs: Any,
     ) -> Generator[np.ndarray, None, None]:
         ref_codes, voice_token_id = self._resolve_v3_ref(voice, ref_audio, ref_codes)
-        # Chia chunk theo TEXT đã normalize (giống v2-gpu), giữ inline cues.
-        chunks = normalize_to_chunks_v3(text, max_chars=max_chars)
-        for chunk in chunks:
-            ph = phonemize_text_with_emotions(chunk)
-            wav = self.engine.infer(
-                text="", phonemes=ph, ref_codes=ref_codes,
+        chunks = split_text_into_chunks(text, max_chars=max_chars)
+        if not chunks:
+            return
+
+        import concurrent.futures
+
+        def process_chunk(chunk):
+            phonemes = phonemize_text_with_emotions(chunk)
+            return self.engine.infer(
+                text="", phonemes=phonemes, ref_codes=ref_codes,
                 emotion=emotion, voice_token_id=voice_token_id,
                 temperature=temperature, top_k=top_k, top_p=top_p,
                 max_new_frames=max_new_frames, repetition_penalty=repetition_penalty,
             )
-            yield self._apply_watermark(wav) if apply_watermark else wav
+
+        max_workers = min(2, len(chunks))
+        executor = concurrent.futures.ThreadPoolExecutor(max_workers=max_workers)
+        try:
+            futures = []
+            for i in range(min(max_workers, len(chunks))):
+                futures.append(executor.submit(process_chunk, chunks[i]))
+            
+            for i in range(len(chunks)):
+                wav = futures[i].result()
+                yield self._apply_watermark(wav) if apply_watermark else wav
+                
+                next_idx = i + max_workers
+                if next_idx < len(chunks):
+                    futures.append(executor.submit(process_chunk, chunks[next_idx]))
+        finally:
+            executor.shutdown(wait=False, cancel_futures=True)
 
     def infer_batch(
         self,

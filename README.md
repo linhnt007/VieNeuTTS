@@ -88,10 +88,19 @@ curl -LsSf https://astral.sh/uv/install.sh | sh
      ```
 
 3. **Start the Web UI:**
-   ```bash
-   uv run vieneu-web
-   ```
-   Access the UI at `http://127.0.0.1:7860`.
+   - **Gradio Interface:**
+     ```bash
+     uv run vieneu-web
+     ```
+     Access the UI at `http://127.0.0.1:7860`.
+   - **Web Stream Interface (CPU GGUF):**
+     ```bash
+     make stream
+     # or
+     uv run vieneu-stream
+     ```
+     Access the streaming UI at `http://127.0.0.1:8001`.
+     *Note: The optional URL text extraction feature in the Stream UI requires `trafilatura` (install via `uv pip install trafilatura` or run `uv sync --group gpu`).*
 
 ---
 

@@ -172,3 +172,47 @@ class NeuCodecOnnx:
         )[0].astype(np.float32)
         
         return recon
+
+
+def enable_ftz_daz() -> bool:
+    """Dynamically compiles and enables Flush-to-Zero and Denormals-are-Zero for CPU speedups."""
+    import ctypes
+    import subprocess
+    import tempfile
+    import os
+    from pathlib import Path
+    
+    # Check architecture - FTZ/DAZ are SSE features, only relevant for x86_64 / i386
+    import platform
+    if platform.machine().lower() not in ("x86_64", "amd64", "i386", "i686"):
+        return False
+
+    c_code = """
+    #include <xmmintrin.h>
+    #include <pmmintrin.h>
+    void enable_ftz_daz() {
+        _MM_SET_FLUSH_ZERO_MODE(_MM_FLUSH_ZERO_ON);
+        _MM_SET_DENORMALS_ZERO_MODE(_MM_DENORMALS_ZERO_ON);
+    }
+    """
+    try:
+        tmpdir = Path(tempfile.gettempdir())
+        c_path = tmpdir / "ftz_helper.c"
+        so_path = tmpdir / "ftz_helper.so"
+        
+        c_path.write_text(c_code, encoding="utf-8")
+        
+        # Compile using gcc
+        subprocess.run(
+            ["gcc", "-O3", "-shared", "-o", str(so_path), "-fPIC", str(c_path)],
+            capture_output=True,
+            check=True
+        )
+        # Load and run
+        lib = ctypes.CDLL(str(so_path))
+        lib.enable_ftz_daz()
+        logger.info("⚡ Successfully compiled and enabled FTZ/DAZ for CPU denormals speedup!")
+        return True
+    except Exception as e:
+        logger.warning(f"⚠️ Could not compile/enable FTZ/DAZ: {e}")
+        return False

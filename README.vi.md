@@ -76,10 +76,19 @@ curl -LsSf https://astral.sh/uv/install.sh | sh
      ```
 
 3. **Khởi chạy Giao diện Web:**
-   ```bash
-   uv run vieneu-web
-   ```
-   Truy cập giao diện tại `http://127.0.0.1:7860`.
+   - **Giao diện Gradio:**
+     ```bash
+     uv run vieneu-web
+     ```
+     Truy cập giao diện tại `http://127.0.0.1:7860`.
+   - **Giao diện Web Stream (CPU GGUF):**
+     ```bash
+     make stream
+     # hoặc
+     uv run vieneu-stream
+     ```
+     Truy cập giao diện stream tại `http://127.0.0.1:8001`.
+     *Lưu ý: Tính năng tùy chọn trích xuất văn bản từ URL trong giao diện Web Stream yêu cầu thư viện `trafilatura` (cài đặt qua `uv pip install trafilatura` hoặc chạy `uv sync --group gpu`).*
 
 ---
 

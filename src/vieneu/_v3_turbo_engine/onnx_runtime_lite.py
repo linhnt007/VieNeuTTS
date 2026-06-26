@@ -64,6 +64,8 @@ class OnnxV3LiteEngine:
         **_kw,
     ):
         import onnxruntime as ort
+        from vieneu.utils import enable_ftz_daz
+        enable_ftz_daz()
 
         self._lock = threading.RLock()
         self.device = _Dev()
@@ -106,15 +108,31 @@ class OnnxV3LiteEngine:
         self.tokenizer = Tokenizer.from_file(str(tok_path))
 
         # ── ONNX sessions ──────────────────────────────────────────────────
-        so = ort.SessionOptions()
-        if threads and threads > 0:
-            so.intra_op_num_threads = threads
+        # Session options for single-token autoregressive steps (1 thread is fastest)
+        so_ar = ort.SessionOptions()
+        so_ar.intra_op_num_threads = 1
+        so_ar.inter_op_num_threads = 1
+        so_ar.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+
+        # Session options for prefill/codec decode (multi-threading is beneficial)
+        import os
+        so_bulk = ort.SessionOptions()
+        so_bulk.intra_op_num_threads = threads if threads > 0 else min(8, os.cpu_count() or 4)
+        so_bulk.inter_op_num_threads = 1
+        so_bulk.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+
         prov = ["CPUExecutionProvider"]
-        self.sess_pre = ort.InferenceSession(str(vd / "vieneu_prefill.onnx"), so, providers=prov)
-        self.sess_dec = ort.InferenceSession(str(vd / "vieneu_decode_step.onnx"), so, providers=prov)
-        self.sess_ac = ort.InferenceSession(str(vd / "vieneu_acoustic_cached.onnx"), so, providers=prov)
+        self.sess_pre = ort.InferenceSession(str(vd / "vieneu_prefill.onnx"), so_bulk, providers=prov)
+        
+        # Load quantized decode step if available (2x faster on CPU)
+        dec_path = vd / "vieneu_decode_step_quant.onnx"
+        if not dec_path.exists():
+            dec_path = vd / "vieneu_decode_step.onnx"
+        self.sess_dec = ort.InferenceSession(str(dec_path), so_ar, providers=prov)
+        
+        self.sess_ac = ort.InferenceSession(str(vd / "vieneu_acoustic_cached.onnx"), so_ar, providers=prov)
         self.sess_codec_dec = ort.InferenceSession(
-            str(cd / "moss_audio_tokenizer_decode_full.onnx"), so, providers=prov)
+            str(cd / "moss_audio_tokenizer_decode_full.onnx"), so_bulk, providers=prov)
         self._codec_enc_path = str(cd / "moss_audio_tokenizer_encode.onnx")
         self._sess_codec_enc = None  # lazy (only for cloning)
         self.nH_loc = int(c.get("local_num_attention_heads", 8))
@@ -203,9 +221,9 @@ class OnnxV3LiteEngine:
     def _acoustic_frame(self, h, temperature, top_k, top_p, rep_pen, hist):
         H, nH, hd = self.hidden, self.nH_loc, self.hd_loc
         empty = np.zeros((1, nH, 0, hd), dtype=np.float32)
-        cond = h[0].astype(np.float32)
-        txt = self.text_emb[self.sgs].astype(np.float32)
-        tok = np.stack([cond, txt])[None].astype(np.float32)        # (1,2,H)
+        cond = h[0]
+        txt = self.text_emb[self.sgs]
+        tok = np.stack([cond, txt])[None]                            # (1,2,H)
         o = self.sess_ac.run(None, {
             "token_emb": tok, "position_ids": np.array([[0, 1]], np.int64),
             "past_k_0": empty, "past_k_1": empty, "past_v_0": empty, "past_v_1": empty})
@@ -213,7 +231,7 @@ class OnnxV3LiteEngine:
         slot0 = hidden[0, 0]
 
         def samp(ch, vec):
-            logits = vec.astype(np.float32) @ self.audio_emb[ch].T   # (Va,)
+            logits = np.dot(self.audio_emb[ch], vec)                  # Contiguous dot product
             prev = hist[ch] if hist is not None else None
             code = self._sample(logits, temperature, top_k, top_p, rep_pen, prev)
             if hist is not None:
@@ -222,13 +240,13 @@ class OnnxV3LiteEngine:
 
         codes = [samp(0, hidden[0, 1])]
         for ch in range(1, self.n_vq):
-            emb = self.audio_emb[ch - 1][codes[-1]].astype(np.float32)
+            emb = self.audio_emb[ch - 1][codes[-1]]
             o = self.sess_ac.run(None, {
                 "token_emb": emb.reshape(1, 1, H), "position_ids": np.array([[ch + 1]], np.int64),
                 "past_k_0": pk0, "past_k_1": pk1, "past_v_0": pv0, "past_v_1": pv1})
             hidden, pk0, pk1, pv0, pv1 = o
             codes.append(samp(ch, hidden[0, 0]))
-        text_logits = slot0.astype(np.float32) @ self.text_emb.T
+        text_logits = np.dot(self.text_emb, slot0)
         eos = int(text_logits.argmax()) == self.eos_speech
         return codes, eos
 
@@ -246,31 +264,30 @@ class OnnxV3LiteEngine:
         rows = self._build_rows(phonemes, ref_codes, emo)
         prompt_embeds = self._embed_rows(rows)                       # (1, T, H)
 
-        with self._lock:
-            pre = self.sess_pre.run(None, {"inputs_embeds": prompt_embeds})
-            past_k = [pre[1 + i] for i in range(self.L)]
-            past_v = [pre[1 + self.L + i] for i in range(self.L)]
-            h = pre[0][:, -1]
-            Tprompt = prompt_embeds.shape[1]
-            hist = [set() for _ in range(self.n_vq)] if not math.isclose(repetition_penalty, 1.0) else None
-            frames: List[np.ndarray] = []
-            for t in range(max_new_frames):
-                codes, eos = self._acoustic_frame(h, temperature, top_k, top_p, repetition_penalty, hist)
-                frames.append(np.asarray(codes, dtype=np.int64))
-                if eos:
-                    break
-                slot = np.full((1, 1, self.n_vq + 1), self.audio_pad, dtype=np.int64)
-                slot[:, :, 0] = self.sgs
-                slot[0, 0, 1:] = codes
-                se = self._embed_rows(slot[0])                       # (1,1,H)
-                feed = {"inputs_embeds": se, "position_ids": np.array([[Tprompt + t]], np.int64)}
-                for i in range(self.L):
-                    feed[f"past_k_{i}"] = past_k[i]
-                    feed[f"past_v_{i}"] = past_v[i]
-                out = self.sess_dec.run(None, feed)
-                h = out[0][:, 0]
-                past_k = [out[1 + i] for i in range(self.L)]
-                past_v = [out[1 + self.L + i] for i in range(self.L)]
+        pre = self.sess_pre.run(None, {"inputs_embeds": prompt_embeds})
+        past_k = [pre[1 + i] for i in range(self.L)]
+        past_v = [pre[1 + self.L + i] for i in range(self.L)]
+        h = pre[0][:, -1]
+        Tprompt = prompt_embeds.shape[1]
+        hist = [set() for _ in range(self.n_vq)] if not math.isclose(repetition_penalty, 1.0) else None
+        frames: List[np.ndarray] = []
+        for t in range(max_new_frames):
+            codes, eos = self._acoustic_frame(h, temperature, top_k, top_p, repetition_penalty, hist)
+            frames.append(np.asarray(codes, dtype=np.int64))
+            if eos:
+                break
+            slot = np.full((1, 1, self.n_vq + 1), self.audio_pad, dtype=np.int64)
+            slot[:, :, 0] = self.sgs
+            slot[0, 0, 1:] = codes
+            se = self._embed_rows(slot[0])                       # (1,1,H)
+            feed = {"inputs_embeds": se, "position_ids": np.array([[Tprompt + t]], np.int64)}
+            for i in range(self.L):
+                feed[f"past_k_{i}"] = past_k[i]
+                feed[f"past_v_{i}"] = past_v[i]
+            out = self.sess_dec.run(None, feed)
+            h = out[0][:, 0]
+            past_k = [out[1 + i] for i in range(self.L)]
+            past_v = [out[1 + self.L + i] for i in range(self.L)]
 
         if not frames:
             return np.zeros(0, dtype=np.float32)
@@ -300,7 +317,9 @@ class OnnxV3LiteEngine:
         wav = wav[None].astype(np.float32)                         # (1, 2, n)
         lens = np.array([wav.shape[-1]], dtype=np.int32)
         if self._sess_codec_enc is None:
-            import onnxruntime as ort
-            self._sess_codec_enc = ort.InferenceSession(self._codec_enc_path, providers=["CPUExecutionProvider"])
+            with self._lock:
+                if self._sess_codec_enc is None:
+                    import onnxruntime as ort
+                    self._sess_codec_enc = ort.InferenceSession(self._codec_enc_path, providers=["CPUExecutionProvider"])
         out = self._sess_codec_enc.run(None, {"waveform": wav, "input_lengths": lens})
         return np.asarray(out[0][0], dtype=np.int64)               # (T, n_vq)

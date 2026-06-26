@@ -36,6 +36,7 @@ Nếu lệnh `make` không được tìm thấy trên hệ thống của bạn, 
 | `make setup-gpu`  | Thiết lập đầy đủ cho GPU (Kiểm tra phụ thuộc tương tác + `uv sync`)          |
 | `make setup-cpu`  | Thiết lập đầy đủ cho CPU (Kiểm tra phụ thuộc tương tác + tráo đổi phụ thuộc) |
 | `make demo`       | Chạy ứng dụng giao diện Gradio                                               |
+| `make stream`     | Chạy giao diện Web Stream (CPU GGUF)                                         |
 | `make docker-gpu` | Khởi động môi trường Docker hỗ trợ GPU                                       |
 | `make docker-cpu` | Khởi động môi trường Docker chỉ dùng CPU                                     |
 | `make uv`         | Cài đặt hoặc cập nhật trình quản lý gói `uv`                                 |
@@ -77,7 +78,23 @@ Các lệnh cài đặt riêng lẻ cho các công cụ cốt lõi.
 
 Sau khi thiết lập xong, hãy dùng lệnh này để khởi chạy giao diện web Gradio. Lệnh sử dụng `uv run` để đảm bảo sử dụng đúng môi trường ảo.
 
-### 5. `make docker-gpu` / `make docker-cpu`
+### 5. `make stream`
+
+Khởi chạy máy chủ Web Stream FastAPI (được thiết kế để truyền phát âm thanh trên CPU qua GGUF).
+
+*   **Tính năng Trích xuất Văn bản từ URL**: Giao diện Web Stream chứa một tính năng tùy chọn để trích xuất văn bản từ URL bài viết. Tính năng này yêu cầu thư viện `trafilatura`.
+*   **Cài đặt**:
+    *   Nếu bạn không cần trích xuất URL, máy chủ hoạt động bình thường trên cài đặt tiêu chuẩn mà không cần thư viện này.
+    *   Nếu bạn muốn sử dụng tính năng trích xuất URL, hãy cài đặt nó bằng:
+        ```bash
+        uv pip install trafilatura
+        ```
+        hoặc đồng bộ hóa không gian làm việc với nhóm phụ thuộc GPU:
+        ```bash
+        uv sync --group gpu
+        ```
+
+### 6. `make docker-gpu` / `make docker-cpu`
 
 Các lệnh Docker được đơn giản hóa.
 

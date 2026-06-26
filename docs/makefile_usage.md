@@ -36,8 +36,9 @@ If the `make` command is not found on your system, follow the instructions for y
 | `make setup-gpu`  | Full setup for GPU (Interactive dependency check + `uv sync`)                 |
 | `make setup-cpu`  | Full setup for CPU (Interactive dependency check + temporary dependency swap) |
 | `make demo`       | Run the Gradio UI application                                                 |
+| `make stream`     | Run the Web Stream UI (CPU GGUF)                                              |
 | `make docker-gpu` | Start Docker environment with GPU support                                     |
-| `make docker-cpu` | Start Docker environment for CPU only                                         |
+| `make docker-cpu` | Start Docker environment for CPU only |
 | `make uv`         | Install or update `uv` package manager                                        |
 | `make espeak`     | Install or guide for installing `eSpeak NG`                                   |
 | `make clean`      | Clean up build artifacts, `.venv`, and caches                                 |
@@ -77,7 +78,23 @@ Standalone installation targets for the core toolchain.
 
 Once setup is complete, use this to launch the Gradio web interface. It uses `uv run` to ensure it uses the correct virtual environment.
 
-### 5. `make docker-gpu` / `make docker-cpu`
+### 5. `make stream`
+
+Launch the Fast API Web Stream server (designed for streaming audio on CPU via GGUF).
+
+*   **URL Text Extraction Feature**: The Web Stream UI contains an optional feature to extract and read article text directly from a URL. This requires the `trafilatura` library.
+*   **Installation**:
+    *   If you don't need URL extraction, the server runs out-of-the-box on a standard setup.
+    *   If you wish to use the URL extraction feature, install it via:
+        ```bash
+        uv pip install trafilatura
+        ```
+        or sync your workspace with the GPU dependency group:
+        ```bash
+        uv sync --group gpu
+        ```
+
+### 6. `make docker-gpu` / `make docker-cpu`
 
 Simplified Docker commands.
 
