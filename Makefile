@@ -1,11 +1,12 @@
 SHELL := /bin/bash
 
-.PHONY: help setup-gpu setup-cpu demo docker-gpu check clean
+.PHONY: help setup-gpu setup-cpu demo docker-gpu check clean download-models
 
 help:
 	@echo "Targets:"
 	@echo "  make check       - check toolchain (python>=3.12, uv, espeak, docker, gpu, .env...)"
 	@echo "  make setup      - setup environment (uv sync)"
+	@echo "  make download-models - download flat models (onnx_flat & codec_flat)"
 	@echo "  make run        - run Gradio UI (alias for 'make demo')"
 	@echo "  make stream     - run Web Stream UI (CPU GGUF)"
 	@echo "  make docker-gpu - run docker compose --profile gpu (auto-create .env if needed)"
@@ -111,6 +112,9 @@ setup: check-install-prereqs
 setup-gpu: setup
 setup-cpu: check-install-prereqs
 	uv sync --no-default-groups
+
+download-models:
+	uv run python scripts/download_models.py
 
 demo:
 	uv run vieneu-web

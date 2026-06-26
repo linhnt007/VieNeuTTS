@@ -19,3 +19,7 @@ finetune/output/
 
 # Merged Models
 merged_models_cache/
+
+# Local ONNX and Codec model caches (flat)
+onnx_flat/
+codec_flat/
